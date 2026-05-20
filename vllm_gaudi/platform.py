@@ -73,7 +73,27 @@ class HpuPlatform(Platform):
             return AttentionBackendEnum.CPU_ATTN.get_path()
 
         if attn_selector_config.use_sparse:
-            raise NotImplementedError("Sparse Attention is not supported on HPU.")
+            # [UnieAI patch] Sparse MLA (DeepSeek Sparse Attention / DSA)
+            # — used by DeepSeek-V3.2, GLM-5, GLM-5.1, etc. — has no
+            # dedicated HPU kernel yet. Fall back to dense
+            # HPUMLAAttentionBackend so the model is at least runnable.
+            # The model's Indexer module is still constructed and
+            # executed in forward (its top-k output is ignored by the
+            # dense impl, since MLAAttention.forward dispatches on
+            # isinstance(impl, SparseMLAAttentionImpl)).
+            # Expect higher memory use and long-context perf regression
+            # versus the CUDA/ROCm/XPU sparse paths.
+            # TODO(UnieAI): implement a real HPUMLASparseAttentionBackend
+            # (see vllm/v1/attention/backends/mla/xpu_mla_sparse.py for
+            # the closest reference).
+            logger.warning_once(
+                "[UnieAI] Sparse MLA (DSA) has no HPU kernel; falling "
+                "back to dense HPUMLAAttentionBackend. Models affected "
+                "include DeepSeek-V3.2 and GLM-5 / GLM-5.1.")
+            assert attn_selector_config.use_mla, (
+                "Sparse attention path was requested without use_mla; "
+                "this combination is not handled on HPU.")
+            # fall through to the MLA branch below.
 
         if attn_selector_config.use_mla:
             logger.info("Using HPUAttentionMLA backend.")
