@@ -155,10 +155,10 @@ class HPUMLAAttention(MLAAttention):
         # because a 1D scale is incompatible with a 2D block group_shape.
         # We handle this by directly dequantizing kv_b_proj for the HPU path.
         kv_b_proj = self.kv_b_proj
-        weight = kv_b_proj.weight
+        weight = getattr(kv_b_proj, 'weight', None)
         weight_scale_inv = getattr(kv_b_proj, 'weight_scale_inv', None)
 
-        if weight.dtype == torch.float8_e4m3fn and weight_scale_inv is not None:
+        if weight is not None and weight.dtype == torch.float8_e4m3fn and weight_scale_inv is not None:
             if weight_scale_inv.dim() == 1:
                 # Channel-wise FP8 (produced by VLLM_HPU_FORCE_CHANNEL_FP8=True):
                 # one scale per output channel; dequant via simple broadcast multiply.
@@ -288,3 +288,25 @@ class HPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             use_sparse=self.is_sparse,
             indexer=self.indexer,
         )
+
+    def forward(self, *args, **kwargs):
+        # [UnieAI workaround] When using dense MLA fallback (no HPU sparse
+        # kernel), the Indexer module's forward fails because its k_norm
+        # expects a different tensor layout than what dense MLA provides.
+        # We temporarily replace self.indexer with a no-op so the upstream
+        # MultiHeadLatentAttentionWrapper.forward skips the sparse indexing
+        # path. The dense impl ignores the indexer output anyway.
+        if self.is_sparse and self.indexer is not None:
+            saved_indexer = self.indexer
+            self.indexer = None
+            # Also patch mla_attn's indexer reference if it has one
+            saved_mla_indexer = getattr(self.mla_attn, 'indexer', None)
+            if saved_mla_indexer is not None:
+                self.mla_attn.indexer = None
+            try:
+                return super().forward(*args, **kwargs)
+            finally:
+                self.indexer = saved_indexer
+                if saved_mla_indexer is not None:
+                    self.mla_attn.indexer = saved_mla_indexer
+        return super().forward(*args, **kwargs)
